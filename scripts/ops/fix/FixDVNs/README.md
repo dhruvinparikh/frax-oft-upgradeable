@@ -65,6 +65,74 @@ The `3*_SetSendLib*` simulations may hit `LZ_SameValue()` before the correspondi
 
 Commit generated JSON from `generated/canary-nethermind/` when it is ready for signer review.
 
+## Adding a DVN to one lane
+
+`generate-lane-dvn-batches.py` changes the required DVN stack of a single lane with plain eth_calls, so it also works on chains forge cannot fork (Somnia). It reads the desired stack from `config/dvn` and `config/confirmations` the same way `SetDVNs.s.sol` does, and skips routes whose peer is 0 (retired lanes such as the sealed FPI routes, which the forge scripts above would reopen). It writes nothing if a peer, delegate or library on either end differs from what it expects, or if `config/confirmations` has a receive end asking for more confirmations than its sender sends with. Every call, and then the whole batch through MultiSendCallOnly, is simulated from the Safe that executes it.
+
+A packet is verified by the DVNs its source's send config names, and its destination's receive config decides which DVNs must have verified it. So a new DVN goes in two steps, each on both ends of the lane:
+
+1. `--step send`: the send configs name the new stack. New packets pay the new DVN, and the receive side still needs only the old stack.
+2. `--step receive`: the new stack becomes required.
+
+A receive config executed before the other end's send config would leave every packet sent in between waiting for a DVN that was never assigned to it. So step 2 on a chain waits until all of this holds:
+
+- Step 1 has executed on both chains. Step 1 on one chain alone is safe: packets from that chain pay the new DVN and still commit under the old receive configs.
+- A packet sent after step 1 in each direction passes `--packet <source chain id>:<txHash>`, given the hash of the send transaction: its source paid the new DVN, and the new DVN verified it with the confirmations the destination needs (`gate: OK`). `gate: WAITING` means the new DVN has not verified it yet, so check again later; `gate: not a test packet` means it was sent before its source's step 1. Any transfer works, a small frxUSD send for example.
+- Nothing sent before step 1 is still waiting. Right after step 1 executes on a chain, note the `sent` numbers `--status` shows for its routes. Step 2 on the other chain waits until `committed on` reaches them (`not committed 0` on every route, read after that step 1 executed, also does).
+
+Right before proposing a step-2 batch, run the receive step again with the same arguments but without `--write`: that batch's chain must show `same calls as` the batch and no `WARNING`. It also warns while the other chain still has packets for it that are not committed. Propose step 2 only once all of this holds: a proposal waiting at a Safe's next nonce holds up every later transaction of that Safe.
+
+When a packet commits, ReceiveUln302 deletes the entries of the DVNs in the receive config, so `--packet` shows them as `no entry, cleared at commit`; the commit is their proof. Before step 2 the new DVN is not in the receive config, so it keeps its entry, and that entry is what the gate reads.
+
+If the new DVN does not verify a delivered test packet, do not run step 2. Some DVNs skip a packet that already committed without them. To tell that apart from a DVN that does not serve the lane, ask the DVN's operator, or send a packet that cannot commit without it. The mock FRAX pair of `scripts/ops/FraxDVNTest` can carry one once its owner (the dev EOA) has set the new DVN into its send and receive configs on both chains, four `setConfig` calls. A test packet the DVN never verifies then blocks that pair until its receive config is put back or the packet is skipped. If the DVN does not serve the lane, back out step 1.
+
+### Backing out
+
+Set the new DVN's entries in `config/dvn` back to zero and generate into a separate folder, for example `--out-dir <lane>-rollback`.
+
+- After step 1 only: `--step send`. Its batches put the old send configs back.
+- After step 2: `--step receive` first (with `--hop-num-dvns` at the old count if the spoke's hop changed), executed on both chains, then `--step send`. Packets already waiting for the new DVN can commit once the old receive config is back; if `--status` still shows one as not committed, anyone can commit it with `commitVerification(packetHeader, payloadHash)` on ReceiveUln302. Backing out the send step first would leave new packets waiting for a DVN they did not pay, so the send step warns while the other end still requires it. The warning names that DVN by its address, since `config/dvn` no longer lists it.
+
+Replacing a DVN takes two changes: add the new one as above, then remove the old one the way this section backs one out.
+
+### Fraxtal <> Somnia: Canary
+
+The five live OFTs (WFRAX, sfrxUSD, sfrxETH, frxUSD, frxETH) go from 4/4 (Frax, Horizen, LayerZero Labs, Nethermind) to 5/5 with Canary: `0x6398e91001cc1682bba103e6b2489fa5675a5a64` on Fraxtal, `0xc9ca319f6da263910fd9b037ec3d817a814ef3d8` on Somnia. Confirmations stay 5 from Fraxtal and 200 from Somnia, with no optional DVNs. FPI's lane is sealed and is left as it is.
+
+| Step | File in `generated/somnia-canary/evm/` | Safe | Calls |
+| --- | --- | --- | --- |
+| 1 | `1-SetSendConfig-252-to-5031.json` | Fraxtal `0x5f25218ed9474b721d6a38c115107428E832fA2E` | 5 × `setConfig` on SendUln302 for eid 30380 |
+| 1 | `1-SetSendConfig-5031-to-252.json` | Somnia `0x9527e19F55d1afCE9F1e9Edcea79552bF41983F9` | 5 × `setConfig` on SendUln302 for eid 30255 |
+| 2 | `2-SetReceiveConfig-252-to-5031.json` | Fraxtal `0x5f25218ed9474b721d6a38c115107428E832fA2E` | 5 × `setConfig` on ReceiveUln302 for eid 30380 |
+| 2 | `2-SetReceiveConfig-5031-to-252.json` | Somnia `0x9527e19F55d1afCE9F1e9Edcea79552bF41983F9` | 5 × `setConfig` on ReceiveUln302 for eid 30255, then `RemoteHopV2.setNumDVNs(5)` |
+
+`setNumDVNs(5)` puts the Somnia hop in line with the hub and the other spokes, whose `numDVNs` is the DVN count of their lane to Fraxtal: five on every Fraxtal lane once this one has Canary. The V1 `RemoteMintRedeemHop` on Somnia keeps `numDVNs` 4: there it multiplies a local DVN fee of a fraction of a cent, so no sensible value of it covers Canary. Its `hopFee` marks up only its `quoteHop()` estimate of the hub leg, and covering Canary through it would take a markup of several hundred percent. So once the Fraxtal step 1 executes, the Fraxtal hub pays Canary's $1 on V1 hop legs into Somnia.
+
+Canary adds its $1 floor, the same as on the other Fraxtal lanes, to every message on this lane: a few FRAX per Fraxtal → Somnia send and about 6 SOMI per Somnia → Fraxtal send, at LayerZero's price feed. Two hop fee follow-ups:
+
+- From the moment the Fraxtal step-1 batch executes, the hub pays Canary on every Fraxtal → Somnia leg, while the spokes still price that leg without it. Rerun `hop-v2/scripts/generateFeeMultipliers.ts` after that batch executes and set the new multipliers into Somnia on every spoke. The script prices each destination from the Fraxtal lockboxes' live `quoteSend` and reads each spoke's `numDVNs`. Until then the hub's FRAX covers the difference.
+- Somnia's own multipliers were fitted with `numDVNs` 4, so after the Somnia step-2 batch the DVN part of its hop quotes runs 25% high until they are regenerated too. A run of the script after that batch covers both.
+
+Regenerate, check between the steps, check a test packet, and recheck step 2 right before proposing it with:
+
+```bash
+./scripts/ops/fix/FixDVNs/generate-lane-dvn-batches.py --lane 252,5031 --step send --out-dir somnia-canary --write
+./scripts/ops/fix/FixDVNs/generate-lane-dvn-batches.py --lane 252,5031 --step receive --hop-num-dvns 5 --out-dir somnia-canary --write
+./scripts/ops/fix/FixDVNs/generate-lane-dvn-batches.py --lane 252,5031 --status
+./scripts/ops/fix/FixDVNs/generate-lane-dvn-batches.py --lane 252,5031 --packet 252:<txHash>
+./scripts/ops/fix/FixDVNs/generate-lane-dvn-batches.py --lane 252,5031 --packet 5031:<txHash>
+./scripts/ops/fix/FixDVNs/generate-lane-dvn-batches.py --lane 252,5031 --step receive --hop-num-dvns 5 --out-dir somnia-canary
+```
+
+Test transfers go through the dev wallets, after step 1. The dev EOA that owns them runs the task and pays the LayerZero fee: after step 1 a few FRAX from Fraxtal and about 8 SOMI from Somnia, Canary's share included. Fund it on both chains before step 1, so the gate does not wait on funding while the hub already pays Canary. Send Fraxtal → Somnia first and wait until it is delivered: the second transfer sends back what the first delivered to the Somnia dev wallet. Run each with `--dry-run` first: it prints the fee and checks the balance.
+
+```bash
+pnpm exec hardhat frax:wallet:send --src-eid 30255 --dst-eid 30380 --tokens frxUSD=0.5 --route direct
+pnpm exec hardhat frax:wallet:send --src-eid 30380 --dst-eid 30255 --tokens frxUSD=0.5 --route direct
+```
+
+The L0Config RPC for Somnia prunes old receipts; for an older transaction set `RPC_URL_5031=https://api.infra.mainnet.somnia.network`.
+
 ## Frax DVN Rollout
 
 Team, the frax DVN upgrade transactions are queued. 
